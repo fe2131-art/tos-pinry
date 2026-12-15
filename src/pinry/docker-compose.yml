@@ -167,7 +167,7 @@ services:
         if [ ! -f /data/local_settings.py ]; then
           cp /pinry/pinry/settings/local_settings.example.py /data/local_settings.py
           key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-          sed -i "s/secret_key_place_holder/$key/" /data/local_settings.py
+          sed -i "s/secret_key_place_holder/$$key/" /data/local_settings.py
           sed -i "s/^PUBLIC = True/PUBLIC = False/" /data/local_settings.py
           chmod 600 /data/local_settings.py
         fi
