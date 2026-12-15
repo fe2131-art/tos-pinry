@@ -86,33 +86,34 @@ services:
       - "18396:80"
     environment:
       - TZ=${TZ:-Asia/Shanghai}
-    user: "0:0"
-    # Root is explicit, because
-    # the official image
-    # declares no user and its
-    # start script must start
-    # as root (it collects
-    # static files, migrates
-    # the database, chowns
-    # /data and starts nginx);
-    # Pinry itself runs as uid
-    # 1000 (www-data, gunicorn
-    # and nginx workers). This
-    # root exemption is
-    # disclosed in the .lang
-    # in all 26 languages.
+    # V1 remediation 2026-12-15 (campaign batch B4): runs as
+    # uid 1000, the uid Pinry itself already ran as (www-data,
+    # gunicorn and nginx workers). The TOS installer chowns the
+    # app data folder (/data) to this UID. The upstream start
+    # script is bypassed (see the wrapper below): its copy of
+    # local_settings.py into /pinry and its chown step both
+    # fail as uid 1000.
+    user: "1000:1000"
     # Third-party API
-    # disclosure: no external
-    # service is contacted by
-    # default; when a pin is
-    # created from a URL the
-    # server downloads that
-    # user-specified URL, and
-    # avatar images may be
-    # loaded from Gravatar
-    # using a hash of the
-    # user's e-mail address;
-    # plugins contact only
+    # disclosure: by default
+    # each page load fetches
+    # the icon font stylesheet
+    # from cdn.jsdelivr.net,
+    # and the browser loads
+    # avatars from Gravatar
+    # using the MD5 hash of
+    # the user's e-mail address
+    # whenever pins or a
+    # profile are viewed; no
+    # telemetry or update check
+    # runs. Pins, images,
+    # database and settings
+    # stay on this NAS.
+    # Creating a pin from a URL
+    # makes the server download
+    # that user-specified URL
+    # (public addresses only),
+    # and plugins contact only
     # what the admin
     # configures. This is
     # disclosed in the .lang
@@ -133,15 +134,36 @@ services:
     # an existing
     # local_settings.py is
     # never overwritten. Then
-    # exec the image's own
-    # start script (the image's
-    # own command).
+    # bypass the image's own
+    # start script: generate an
+    # equivalent settings module
+    # (/data/pinry_docker_
+    # settings.py) that reads
+    # /data/local_settings.py,
+    # and an nginx.conf with
+    # pid, logs and temp paths
+    # under /data; run
+    # collectstatic and migrate,
+    # start nginx, then exec
+    # gunicorn directly. The
+    # generated nginx.conf
+    # keeps `user www-data;`:
+    # nginx chowns its temp
+    # paths to that uid, and
+    # as uid 1000 (www-data in
+    # this image) the data
+    # folder owner already
+    # matches, so the chown is
+    # a no-op; without the
+    # directive nginx would
+    # try to chown to nobody
+    # and fail as uid 1000.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
-        mkdir -p /data
+        mkdir -p /data /data/nginx-tmp/body /data/nginx-tmp/proxy /data/nginx-tmp/fastcgi /data/nginx-tmp/uwsgi /data/nginx-tmp/scgi
         if [ ! -f /data/local_settings.py ]; then
           cp /pinry/pinry/settings/local_settings.example.py /data/local_settings.py
           key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -149,7 +171,102 @@ services:
           sed -i "s/^PUBLIC = True/PUBLIC = False/" /data/local_settings.py
           chmod 600 /data/local_settings.py
         fi
-        exec /pinry/docker/scripts/start.sh
+        cat > /data/pinry_docker_settings.py <<'PYEOF'
+        import logging
+
+        from pinry.settings.base import *
+
+
+        # SECURITY WARNING: keep the secret key used in production secret!
+        if 'SECRET_KEY' not in os.environ:
+            logging.warning(
+                "No SECRET_KEY given in environ, please have a check."
+                "If you have a local_settings file, please ignore this warning."
+            )
+        SECRET_KEY = os.environ.get('SECRET_KEY', "PLEASE_REPLACE_ME")
+
+        # SECURITY WARNING: don't run with debug turned on in production!
+        DEBUG = False
+
+        # SECURITY WARNING: use your actual domain name in production!
+        ALLOWED_HOSTS = ['*']
+
+        # Database
+        # https://docs.djangoproject.com/en/1.10/ref/settings/#databases
+
+        DATABASES = {
+            'default': {
+                'ENGINE': 'django.db.backends.postgresql_psycopg2',
+                'NAME': 'postgres',
+                'USER': 'postgres',
+                'HOST': 'db',
+                'PORT': 5432,
+            }
+        }
+
+        USE_X_FORWARDED_HOST = True
+
+        REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = [
+            'rest_framework.renderers.JSONRenderer',
+        ]
+
+        # local_settings is required (upstream docker.py imports it
+        # unconditionally); read the TOS data-folder copy instead of
+        # /pinry/pinry/settings/local_settings.py, which uid 1000
+        # cannot write.
+        with open('/data/local_settings.py') as _f:
+            exec(compile(_f.read(), '/data/local_settings.py', 'exec'), globals())
+        PYEOF
+        cat > /data/nginx.conf <<'EOF'
+        user www-data;
+        worker_processes 4;
+        pid /data/nginx.pid;
+
+        events {
+            worker_connections 768;
+        }
+
+        http {
+            sendfile on;
+            tcp_nopush on;
+            tcp_nodelay on;
+            keepalive_timeout 65;
+            types_hash_max_size 2048;
+            client_max_body_size 1m;
+
+            server_names_hash_bucket_size 64;
+
+            include /etc/nginx/mime.types;
+            default_type application/octet-stream;
+
+            access_log /data/nginx-access.log;
+            error_log /data/nginx-error.log;
+
+            client_body_temp_path /data/nginx-tmp/body;
+            proxy_temp_path /data/nginx-tmp/proxy;
+            fastcgi_temp_path /data/nginx-tmp/fastcgi;
+            uwsgi_temp_path /data/nginx-tmp/uwsgi;
+            scgi_temp_path /data/nginx-tmp/scgi;
+
+            gzip on;
+            gzip_disable "msie6";
+            gzip_vary on;
+            gzip_proxied any;
+            gzip_comp_level 6;
+            gzip_types text/plain text/css application/json application/x-javascript text/xml application/xml application/xml+rss text/javascript;
+
+            include /etc/nginx/conf.d/*.conf;
+            include /etc/nginx/sites-enabled/*;
+        }
+        EOF
+        export DJANGO_SETTINGS_MODULE=pinry_docker_settings
+        export PYTHONPATH=/data
+        cd /pinry
+        python manage.py collectstatic --noinput
+        python manage.py migrate --noinput
+        nginx -t -c /data/nginx.conf
+        nginx -c /data/nginx.conf
+        exec gunicorn pinry.wsgi -b 0.0.0.0:8000 -w 4 --capture-output --timeout 30 --user www-data --group www-data
     healthcheck:
       # HTTP probe of the web
       # root with the image's
